@@ -100,6 +100,13 @@ def format_pct(value) -> str:
 
 
 SCENARIO_ORDER = ("conservative", "balanced", "fullLeverage")
+# the rent estimate realistically carries ~10-25% error even after all the
+# comp/building-history work in this file - not something a prompt tweak
+# closes, confirmed against an independent per-property rent model. Rather
+# than present a single point estimate as if it were precise, the DCF is
+# also run at this downside rent so the investment decision gets checked
+# against a plausible miss, not just the point estimate
+RENT_DOWNSIDE_FACTOR = 0.9
 
 RENT_SOURCE_LABELS = {
     "disclosed_contract_rent": "disclosed contract rent",
@@ -111,7 +118,23 @@ RENT_SOURCE_LABELS = {
 }
 
 
-def format_message(listing: dict, details: dict, rent_estimate, scenarios: dict, llm_result: dict) -> str:
+def format_scenario_row(scenarios: dict, key: str, kind: str) -> str:
+    values = []
+    for scenario_name in SCENARIO_ORDER:
+        v = (scenarios.get(scenario_name) or {}).get(key)
+        if kind == "eur":
+            values.append(f"{v:,.0f}€" if v is not None else "n/a")
+        elif kind == "int":
+            values.append(str(v) if v is not None else "n/a")
+        else:
+            values.append(format_pct(v))
+    return " / ".join(values)
+
+
+def format_message(
+    listing: dict, details: dict, rent_estimate, scenarios: dict, llm_result: dict,
+    downside_scenarios: dict | None = None,
+) -> str:
     property_info = details.get("property") or {}
     address = property_info.get("streetAddressFreeForm") or listing.get("addressLine1", "")
     friendly_id = listing.get("friendlyId")
@@ -148,16 +171,13 @@ def format_message(listing: dict, details: dict, rent_estimate, scenarios: dict,
         ("totalReturnCashFlowAdjusted", "Total return (adj.)", "pct"),
     ]
     for key, label, kind in rows:
-        values = []
-        for scenario_name in SCENARIO_ORDER:
-            v = (scenarios.get(scenario_name) or {}).get(key)
-            if kind == "eur":
-                values.append(f"{v:,.0f}€" if v is not None else "n/a")
-            elif kind == "int":
-                values.append(str(v) if v is not None else "n/a")
-            else:
-                values.append(format_pct(v))
-        lines.append(f"{label}: {' / '.join(values)}")
+        lines.append(f"{label}: {format_scenario_row(scenarios, key, kind)}")
+
+    if downside_scenarios:
+        downside_pct = round((1 - RENT_DOWNSIDE_FACTOR) * 100)
+        lines += ["", f"*If rent is {downside_pct}% lower than estimated above:*"]
+        lines.append(f"Net yield (pre-tax): {format_scenario_row(downside_scenarios, 'netYieldBeforeTax', 'pct')}")
+        lines.append(f"Cash flow Y1 (after tax): {format_scenario_row(downside_scenarios, 'cashFlowAfterTaxYear1', 'eur')}")
 
     lines += ["", f"*Analysis:* {llm_result.get('narrative', '')}"]
 
@@ -288,7 +308,15 @@ def main():
             refined_inputs = build_listing_inputs(details, refined_rent, loan_term=loan_term)
             scenarios = run_scenarios(refined_inputs, assumptions)
 
-            message = format_message(listing, details, rent_estimate, scenarios, llm_result)
+            # the rent estimate itself realistically carries ~10-25% error
+            # (confirmed against an independent per-property rent model) -
+            # a single point estimate dressed up in a precise-looking DCF
+            # table overstates how much to trust it, so the decision should
+            # be checked against a plausible downside, not just the point
+            downside_inputs = build_listing_inputs(details, refined_rent * RENT_DOWNSIDE_FACTOR, loan_term=loan_term)
+            downside_scenarios = run_scenarios(downside_inputs, assumptions)
+
+            message = format_message(listing, details, rent_estimate, scenarios, llm_result, downside_scenarios)
             if dry_run:
                 print(f"  --- DRY RUN: message for {friendly_id} ---\n{message}\n  --- end message ---")
             else:
