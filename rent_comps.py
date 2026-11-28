@@ -16,20 +16,25 @@ needed here, unlike the hobby pipeline), and if that yields too few comps
 cluster before giving up. Sample size is always reported alongside the
 aggregate, so a thin sample doesn't get presented with false confidence.
 
-The blended comp above mixes all conditions together, which hides a real
-GOOD/SATISFACTORY/TOLERABLE spread - confirmed both the sale and rental
-search APIs accept an overallConditions filter, so estimate_rent_by_condition()
-runs three condition-filtered queries instead of one unconditioned query (no
-per-listing detail fetch needed - a listing's condition is just which query
-returned its friendlyId). Unlike the single blended estimate, the three
-conditions are widened to region together, not independently - confirmed by
-testing that letting them widen independently produces a geography
-confound (a thin condition's region-widened sample can pull in a pricier
-city than the other conditions' city-only samples, making a cross-condition
-comparison compare location, not condition). If every bucket for the
-apartment's own room count comes back empty, it also reports the same
-breakdown for an adjacent room count, so there's at least something to
-derive a relative condition adjustment from.
+The blended comp above mixes different conditions and construction eras
+together. Real evidence (two independent Alma Insights rent-model
+breakdowns) shows construction year matters a lot more to rent than overall
+condition - both examples were pre-1980 buildings with an 11-12% negative
+rent impact from CONSTRUCTION_YEAR, while CONDITION was negligible or
+absent entirely. So estimate_rent_by_era() (pre_1980/1980_2000/2000_plus
+buckets, via the same yearMin/yearMax filters the sale search already
+supported) is the primary stratified fallback; estimate_rent_by_condition()
+is kept too but only as a secondary cross-check, not the main driver.
+
+Both run the same underlying bucketing: query once per bucket, and if any
+bucket is too thin at the city level, widen ALL buckets to the region
+together rather than independently - confirmed by testing that independent
+widening produces a geography confound (a thin bucket's region-widened
+sample can pull in a pricier/cheaper city than another bucket's city-only
+sample, making the comparison compare location, not the bucketed
+dimension). If every bucket for the apartment's own room count comes back
+empty, also reports the same breakdown for an adjacent room count, so
+there's at least something to derive a relative adjustment from.
 """
 import statistics
 from dataclasses import dataclass
@@ -39,6 +44,17 @@ import requests
 PAGE_SIZE = 100
 MIN_COMPS = 5
 CONDITIONS = ("GOOD", "SATISFACTORY", "TOLERABLE")
+CONDITION_FILTERS = {c: {"overall_conditions": [c]} for c in CONDITIONS}
+# inflection points in Finnish housing stock (pre- vs post- major
+# renovation-cycle norms), not a fine-grained grid - the two Alma Insights
+# examples we have evidence for are both pre-1980 buildings; no evidence
+# the construction-year effect is anywhere near as large for newer stock,
+# so bucketing finely there would mostly fit noise
+ERA_FILTERS = {
+    "pre_1980": {"year_max": 1979},
+    "1980_2000": {"year_min": 1980, "year_max": 2000},
+    "2000_plus": {"year_min": 2001},
+}
 ROOM_COUNT_ORDER = ["ONE_ROOM", "TWO_ROOMS", "THREE_ROOMS", "FOUR_ROOMS", "FIVE_ROOMS"]
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -59,6 +75,7 @@ def make_session() -> requests.Session:
 def fetch_rental_listings(
     session: requests.Session, cities: list[str], room_count: str, base_url: str,
     overall_conditions: list[str] | None = None,
+    year_min: int | None = None, year_max: int | None = None,
 ) -> list[dict]:
     url = f"{base_url}/distant/swordsman/v3/announcements/rental/search/listpage"
     body = {
@@ -74,6 +91,10 @@ def fetch_rental_listings(
     }
     if overall_conditions:
         body["overallConditions"] = overall_conditions
+    if year_min is not None:
+        body["yearMin"] = year_min
+    if year_max is not None:
+        body["yearMax"] = year_max
 
     listings = []
     first_result = 0
@@ -151,62 +172,58 @@ def estimate_rent(
     return _widened_estimate(session, city, room_count, all_cities, base_url)
 
 
-def _condition_estimates(
-    session: requests.Session, city: str, room_count: str, all_cities: list[str], base_url: str
-) -> dict:
-    """GOOD/SATISFACTORY/TOLERABLE comps for one room count, all sharing the
-    same geographic scope - city-only if every condition meets MIN_COMPS
-    there, otherwise all three widened to the region together. Letting each
-    condition widen independently would mean a thin condition's region-wide
-    sample could be pulling in a pricier/cheaper city than another
-    condition's city-only sample, confounding condition with geography."""
-    city_aggs = {
-        condition: aggregate(fetch_rental_listings(session, [city], room_count, base_url, [condition]))
-        for condition in CONDITIONS
-    }
-    if all(agg and agg[2] >= MIN_COMPS for agg in city_aggs.values()):
-        return {c: RentEstimate(agg[0], agg[1], agg[2], widened_to_region=False) for c, agg in city_aggs.items()}
-
-    region_aggs = {
-        condition: aggregate(fetch_rental_listings(session, all_cities, room_count, base_url, [condition]))
-        for condition in CONDITIONS
-    }
-    return {
-        c: (RentEstimate(agg[0], agg[1], agg[2], widened_to_region=True) if agg and agg[2] >= MIN_COMPS else None)
-        for c, agg in region_aggs.items()
-    }
-
-
-def estimate_rent_by_condition(
+def _bucketed_estimates(
     session: requests.Session, city: str, room_count: str, all_cities: list[str], base_url: str,
-    subject_condition: str | None = None,
+    bucket_filters: dict[str, dict],
 ) -> dict:
-    """GOOD/SATISFACTORY/TOLERABLE rent estimates for room_count, each
-    independently city->region widened the same way as estimate_rent(). A
-    listing's condition is inferred purely from which of the three queries
-    returned its friendlyId - no per-listing detail fetch needed.
+    """RentEstimate|None per bucket label, all buckets sharing the same
+    geographic scope - city-only if every bucket meets MIN_COMPS there,
+    otherwise all widened to the region together. Letting buckets widen
+    independently would mean a thin bucket's region-wide sample could pull
+    in a pricier/cheaper city than another bucket's city-only sample,
+    confounding the bucketed dimension (condition or era) with geography."""
+    def agg_for(cities_arg: list[str], filters: dict):
+        return aggregate(fetch_rental_listings(session, cities_arg, room_count, base_url, **filters))
 
-    If the bucket matching the apartment's own condition has no data (or,
-    with no known subject condition, if none of the three buckets have any
-    data), also returns the same breakdown for an adjacent room count - not
-    a substitute, just enough for the LLM to derive a relative condition
-    adjustment from a bigger sample rather than having nothing at all."""
-    primary = _condition_estimates(session, city, room_count, all_cities, base_url)
+    city_aggs = {label: agg_for([city], filters) for label, filters in bucket_filters.items()}
+    if all(agg and agg[2] >= MIN_COMPS for agg in city_aggs.values()):
+        return {l: RentEstimate(agg[0], agg[1], agg[2], widened_to_region=False) for l, agg in city_aggs.items()}
 
-    have_enough = primary.get(subject_condition) if subject_condition else any(primary.values())
+    region_aggs = {label: agg_for(all_cities, filters) for label, filters in bucket_filters.items()}
+    return {
+        l: (RentEstimate(agg[0], agg[1], agg[2], widened_to_region=True) if agg and agg[2] >= MIN_COMPS else None)
+        for l, agg in region_aggs.items()
+    }
+
+
+def _adjacent_room_count(room_count: str) -> str | None:
+    if room_count not in ROOM_COUNT_ORDER:
+        return None
+    idx = ROOM_COUNT_ORDER.index(room_count)
+    for candidate_idx in (idx - 1, idx + 1):
+        if 0 <= candidate_idx < len(ROOM_COUNT_ORDER):
+            return ROOM_COUNT_ORDER[candidate_idx]
+    return None
+
+
+def _bucketed_estimate_with_fallback(
+    session: requests.Session, city: str, room_count: str, all_cities: list[str], base_url: str,
+    bucket_filters: dict[str, dict], subject_bucket: str | None,
+) -> dict:
+    """Bucketed comps for room_count. If the bucket matching the subject's
+    own value has no data (or, with no known subject value, if no bucket
+    has any data), also returns the same breakdown for an adjacent room
+    count - not a substitute, just enough to derive a relative adjustment
+    from a bigger sample rather than having nothing at all."""
+    primary = _bucketed_estimates(session, city, room_count, all_cities, base_url, bucket_filters)
+
+    have_enough = primary.get(subject_bucket) if subject_bucket else any(primary.values())
     if have_enough:
         return {"roomCount": room_count, "estimates": primary, "fallbackRoomCount": None, "fallbackEstimates": None}
 
-    fallback_room_count = None
-    if room_count in ROOM_COUNT_ORDER:
-        idx = ROOM_COUNT_ORDER.index(room_count)
-        for candidate_idx in (idx - 1, idx + 1):
-            if 0 <= candidate_idx < len(ROOM_COUNT_ORDER):
-                fallback_room_count = ROOM_COUNT_ORDER[candidate_idx]
-                break
-
+    fallback_room_count = _adjacent_room_count(room_count)
     fallback_estimates = (
-        _condition_estimates(session, city, fallback_room_count, all_cities, base_url)
+        _bucketed_estimates(session, city, fallback_room_count, all_cities, base_url, bucket_filters)
         if fallback_room_count else None
     )
     return {
@@ -215,3 +232,39 @@ def estimate_rent_by_condition(
         "fallbackRoomCount": fallback_room_count,
         "fallbackEstimates": fallback_estimates,
     }
+
+
+def estimate_rent_by_condition(
+    session: requests.Session, city: str, room_count: str, all_cities: list[str], base_url: str,
+    subject_condition: str | None = None,
+) -> dict:
+    """GOOD/SATISFACTORY/TOLERABLE rent estimates for room_count. A listing's
+    condition is inferred purely from which of the three queries returned
+    its friendlyId - no per-listing detail fetch needed. Secondary signal
+    only now - see estimate_rent_by_era(), which the evidence favors."""
+    return _bucketed_estimate_with_fallback(
+        session, city, room_count, all_cities, base_url, CONDITION_FILTERS, subject_condition
+    )
+
+
+def era_bucket_for_year(construction_year: int | None) -> str | None:
+    if construction_year is None:
+        return None
+    if construction_year <= 1979:
+        return "pre_1980"
+    if construction_year <= 2000:
+        return "1980_2000"
+    return "2000_plus"
+
+
+def estimate_rent_by_era(
+    session: requests.Session, city: str, room_count: str, all_cities: list[str], base_url: str,
+    subject_construction_year: int | None = None,
+) -> dict:
+    """pre_1980/1980_2000/2000_plus rent estimates for room_count - the
+    primary stratified fallback (see module docstring for why era beats
+    condition as a rent predictor)."""
+    return _bucketed_estimate_with_fallback(
+        session, city, room_count, all_cities, base_url,
+        ERA_FILTERS, era_bucket_for_year(subject_construction_year),
+    )

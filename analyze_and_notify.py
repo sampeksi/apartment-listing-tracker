@@ -38,7 +38,9 @@ from building_history import fetch_building_rental_history, resolve_business_id
 from business_dcf import ListingInputs, load_assumptions, run_scenarios
 from fetch_business import fetch_all_listings
 from llm_analysis import analyze_listing
-from rent_comps import make_session as make_rental_session, estimate_rent, estimate_rent_by_condition
+from rent_comps import (
+    make_session as make_rental_session, estimate_rent, estimate_rent_by_condition, estimate_rent_by_era,
+)
 from telegram_notify import send_message
 
 REPO_ROOT = Path(__file__).resolve().parent
@@ -102,8 +104,9 @@ SCENARIO_ORDER = ("conservative", "balanced", "fullLeverage")
 RENT_SOURCE_LABELS = {
     "disclosed_contract_rent": "disclosed contract rent",
     "building_history": "building's own rental history",
+    "era_matched_comp": "construction-era-matched area comp",
     "condition_matched_comp": "condition-matched area comp",
-    "adjacent_room_count_condition_adjustment": "condition adjustment via adjacent room count",
+    "adjacent_room_count_adjustment": "adjustment via adjacent room count",
     "generic_area_comp": "generic area comp",
 }
 
@@ -231,6 +234,15 @@ def main():
                 print(f"  No rent comps found for {city}/{room_count}, skipping.")
                 continue
 
+            subject_construction_year = residence.get("constructionFinishedYear")
+            try:
+                era_rent_breakdown = estimate_rent_by_era(
+                    rental_session, city, room_count, all_cities, rental_base_url, subject_construction_year
+                )
+            except Exception as e:
+                print(f"  Warning: era-stratified rent comp failed: {e}")
+                era_rent_breakdown = None
+
             subject_condition = (residence.get("inspection") or {}).get("overallCondition")
             try:
                 condition_rent_breakdown = estimate_rent_by_condition(
@@ -264,7 +276,8 @@ def main():
             baseline_scenarios = run_scenarios(baseline_inputs, assumptions)
 
             llm_result = analyze_listing(
-                details, rent_estimate, baseline_scenarios, building_rental_history, condition_rent_breakdown
+                details, rent_estimate, baseline_scenarios, building_rental_history,
+                era_rent_breakdown, condition_rent_breakdown,
             )
 
             # safe single-variable substitutions, same reasoning for both:

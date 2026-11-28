@@ -40,25 +40,30 @@ ANALYSIS_SCHEMA = {
         "rentSourceUsed": {
             "type": "string",
             "enum": [
-                "building_history", "condition_matched_comp",
-                "adjacent_room_count_condition_adjustment", "disclosed_contract_rent",
+                "disclosed_contract_rent", "building_history", "era_matched_comp",
+                "condition_matched_comp", "adjacent_room_count_adjustment",
                 "generic_area_comp",
             ],
             "description": (
                 "Which single source primarily drove estimatedMonthlyRent. "
-                "building_history = this building's own rental history. "
-                "condition_matched_comp = the area comp bucket matching this "
-                "apartment's own disclosed condition, for its own room count. "
-                "adjacent_room_count_condition_adjustment = derived a relative "
-                "condition adjustment from a different room count's condition "
-                "breakdown and applied it to another baseline. "
                 "disclosed_contract_rent = an explicit rent figure stated in "
                 "the listing text itself (e.g. sold with a sitting tenant). "
-                "generic_area_comp = the blended, condition-agnostic comp, "
-                "used because nothing more specific gave a clear basis. If "
-                "more than one source agreed and reinforced each other, name "
-                "the most specific one you actually relied on, and explain "
-                "the rest in rentReasoning."
+                "building_history = this building's own rental history. "
+                "era_matched_comp = the area comp bucket matching this "
+                "apartment's own construction era, for its own room count - "
+                "the primary stratified fallback (construction year matters "
+                "more to rent than condition, per evidence in the system "
+                "prompt). condition_matched_comp = the area comp bucket "
+                "matching this apartment's own disclosed condition - a "
+                "secondary cross-check, rarely the primary driver. "
+                "adjacent_room_count_adjustment = derived a relative "
+                "adjustment (era- or condition-based) from a different room "
+                "count's breakdown and applied it to another baseline. "
+                "generic_area_comp = the blended comp, used because nothing "
+                "more specific gave a clear basis. If more than one source "
+                "agreed and reinforced each other, name the most specific "
+                "one you actually relied on, and explain the rest in "
+                "rentReasoning."
             ),
         },
         "rentReasoning": {
@@ -146,9 +151,10 @@ Three things you need to estimate, since they're not in any structured field:
 1. Achievable monthly rent, plus rentSourceUsed and rentReasoning explaining the pick - priority order, most to least trustworthy:
    a. An explicit rent figure disclosed in the listing text itself (e.g. sold with a sitting tenant at a stated contract rent) - this is a known fact about this exact unit, not an estimate, so it outranks every comp below. rentSourceUsed = disclosed_contract_rent.
    b. This exact building's own rental history, when present. Each entry is dated (ACTIVE = currently listed, or "delisted YYYY-MM" for past ones). Weight recent entries (roughly the last 1-2 years) heavily; treat anything older than ~3 years as weak evidence of today's level - this building's own rents drift upward over time just like the wider market (often a few percent a year), so an old same-size match can understate current rent even when it's otherwise the best-matching data point. Don't just take the most recent same-size entry at face value, either: cross-check it against the building's OTHER unit sizes' most RECENT rents (compare per-sqm, i.e. EUR/sqm) to catch a same-size match that's actually an outlier for this specific building (e.g. a premium top-floor/view unit renting above the building's general level, or the reverse) - adjust down/up by a modest, explicitly stated percentage when the pattern clearly supports it, and show the comparison (which sizes, which dates, which EUR/sqm) in rentReasoning. rentSourceUsed = building_history.
-   c. The condition-matched rent comp for this apartment's own room count - the generic area comp blends GOOD/SATISFACTORY/TOLERABLE condition units together, which can be a bad match for a specific apartment's actual condition (given above as "Overall condition"). Use the bucket matching that condition when it has a real sample size. rentSourceUsed = condition_matched_comp.
-   d. If that condition/room-count bucket is too thin, you may be given the same condition breakdown for an adjacent room count instead - use that only to derive a relative adjustment (e.g. "GOOD-condition units rent for about 12% more than TOLERABLE ones here"), and apply that ratio to whatever baseline you'd otherwise use (building history or the generic comp) - never report that other room count's absolute rent figure as this apartment's own. rentSourceUsed = adjacent_room_count_condition_adjustment.
-   e. The generic area-wide comp (all conditions blended) - a city or district-wide comp can be skewed by a large, varied market (e.g. a big city's average mixes cheap suburbs with its expensive center). Use this only when none of the above give a clear basis. rentSourceUsed = generic_area_comp.
+   c. The era-matched rent comp for this apartment's own room count (construction era: pre-1980 / 1980-2000 / 2000+) - use the bucket matching this apartment's own "Construction year" when it has a real sample size. This is the primary stratified fallback: two independent real-world rent-model breakdowns we've validated against both showed construction year as a major driver (11-12% negative impact for pre-1980 buildings) while overall condition was negligible or absent as a factor - condition matters far less to rent than you might assume. rentSourceUsed = era_matched_comp.
+   d. The condition-matched rent comp for this apartment's own room count (GOOD/SATISFACTORY/TOLERABLE, matching the "Overall condition" given above) - treat this as a secondary cross-check only. Use it to nudge the era-matched figure (or whatever baseline you're using) up/down modestly if the two disagree in a way that makes sense (e.g. this apartment's disclosed condition is notably better/worse than typical), but don't let it override a good era-matched sample. It should rarely be the primary driver - rentSourceUsed = condition_matched_comp only on the rare occasion it actually is.
+   e. If the era (or condition) bucket for this room count is too thin, you may be given the same breakdown for an adjacent room count instead - use that only to derive a relative adjustment (e.g. "pre-1980 units rent for about 10% less than 2000+ ones here"), and apply that ratio to whatever baseline you'd otherwise use - never report that other room count's absolute rent figure as this apartment's own. rentSourceUsed = adjacent_room_count_adjustment.
+   f. The generic area-wide comp (everything blended) - a city or district-wide comp can be skewed by a large, varied market (e.g. a big city's average mixes cheap suburbs with its expensive center, or old buildings with new ones). Use this only when none of the above give a clear basis. rentSourceUsed = generic_area_comp.
    In rentReasoning, be concrete and cite the actual numbers/sources you weighed, including anything that almost changed your mind - this is read for diagnosing which inputs are actually useful, not for the investor-facing narrative.
 2. The housing company's own loan's remaining amortization term - Finnish disclosure text sometimes states this directly (an explicit completion date for an ongoing renovation loan, or an explicit repayment plan); otherwise return null and a fallback will be used.
 3. Any UPCOMING (not yet reflected in the current price) disclosed renovation's likely effect on this apartment's future debt share, achievable rent, and market value - only when the text gives a real basis (e.g. an explicit per-apartment debt-share euro figure, or a dated, scoped renovation plan). If the text is vague or there's no upcoming renovation mentioned, return zeros rather than guessing.
@@ -174,41 +180,54 @@ def format_rental_history(active: list, past: list) -> str:
     return "\n".join(lines)
 
 
-def _format_condition_estimates(estimates: dict) -> str:
+ERA_LABELS = {"pre_1980": "pre-1980", "1980_2000": "1980-2000", "2000_plus": "2000+"}
+
+
+def _format_bucket_estimates(estimates: dict, labels: dict | None = None) -> str:
     lines = []
-    for condition, est in estimates.items():
+    for bucket, est in estimates.items():
+        label = (labels or {}).get(bucket, bucket)
         if est is None:
-            lines.append(f"- {condition}: no comps found")
+            lines.append(f"- {label}: no comps found")
         else:
             lines.append(
-                f"- {condition}: {est.median_rent:.0f} EUR/month "
+                f"- {label}: {est.median_rent:.0f} EUR/month "
                 f"(median {est.median_rent_per_sqm:.2f} EUR/sqm, n={est.sample_size}"
                 f"{', widened to regional cluster' if est.widened_to_region else ''})"
             )
     return "\n".join(lines)
 
 
-def format_condition_breakdown(breakdown: dict | None) -> str:
+def _format_bucketed_breakdown(breakdown: dict | None, dimension_label: str, labels: dict | None = None) -> str:
     if not breakdown:
         return "not available"
     parts = [
-        f"Rent by condition, this apartment's own room count ({breakdown['roomCount']}):",
-        _format_condition_estimates(breakdown["estimates"]),
+        f"Rent by {dimension_label}, this apartment's own room count ({breakdown['roomCount']}):",
+        _format_bucket_estimates(breakdown["estimates"], labels),
     ]
     if breakdown.get("fallbackRoomCount"):
         parts += [
             "",
-            f"That room count's condition buckets were too thin, so here's the same breakdown "
+            f"That room count's {dimension_label} buckets were too thin, so here's the same breakdown "
             f"for an adjacent room count ({breakdown['fallbackRoomCount']}) instead - use this only to "
-            f"derive a relative condition adjustment, never as a direct rent figure for this apartment:",
-            _format_condition_estimates(breakdown["fallbackEstimates"]),
+            f"derive a relative adjustment, never as a direct rent figure for this apartment:",
+            _format_bucket_estimates(breakdown["fallbackEstimates"], labels),
         ]
     return "\n".join(parts)
+
+
+def format_era_breakdown(breakdown: dict | None) -> str:
+    return _format_bucketed_breakdown(breakdown, "construction era", ERA_LABELS)
+
+
+def format_condition_breakdown(breakdown: dict | None) -> str:
+    return _format_bucketed_breakdown(breakdown, "condition")
 
 
 def build_user_message(
     listing_details: dict, rent_estimate, scenarios: dict,
     building_rental_history: tuple[list, list] = ([], []),
+    era_rent_breakdown: dict | None = None,
     condition_rent_breakdown: dict | None = None,
 ) -> str:
     property_info = listing_details.get("property") or {}
@@ -247,6 +266,8 @@ def build_user_message(
         "This specific building's own rental history (more precise when present):",
         format_rental_history(*building_rental_history),
         "",
+        format_era_breakdown(era_rent_breakdown),
+        "",
         format_condition_breakdown(condition_rent_breakdown),
         "",
         "Baseline DCF scenarios (using the generic comp above, fallback housing-company loan term, no renovation adjustment):",
@@ -258,11 +279,13 @@ def build_user_message(
 def analyze_listing(
     listing_details: dict, rent_estimate, scenarios: dict,
     building_rental_history: tuple[list, list] = ([], []),
+    era_rent_breakdown: dict | None = None,
     condition_rent_breakdown: dict | None = None,
 ) -> dict:
     client = anthropic.Anthropic()
     user_message = build_user_message(
-        listing_details, rent_estimate, scenarios, building_rental_history, condition_rent_breakdown
+        listing_details, rent_estimate, scenarios, building_rental_history,
+        era_rent_breakdown, condition_rent_breakdown,
     )
 
     response = client.messages.create(
