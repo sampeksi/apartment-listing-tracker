@@ -27,6 +27,12 @@ import requests
 
 PRH_COMPANY_SEARCH_URL = "https://avoindata.prh.fi/opendata-ytj-api/v3/companies"
 MAX_RETRIES = 3
+# confirmed Etuovi can send Retry-After: 3600 (a full hour) on a 429 - that
+# means "you're blocked for now," not "wait a bit and retry": honoring it
+# literally made a single request sleep for an hour per attempt, looking
+# exactly like a hang. Past this cap, fail fast instead of sleeping - a
+# short wait won't clear a block the server says lasts an hour anyway
+MAX_RETRY_DELAY = 10.0
 
 
 def _get_with_retry(session: requests.Session, url: str, **kwargs) -> requests.Response:
@@ -36,12 +42,14 @@ def _get_with_retry(session: requests.Session, url: str, **kwargs) -> requests.R
     rental history, silently losing real data rather than erroring loudly."""
     for attempt in range(MAX_RETRIES + 1):
         resp = session.get(url, **kwargs)
-        if resp.status_code != 429 or attempt == MAX_RETRIES:
+        if resp.status_code != 429:
             resp.raise_for_status()
             return resp
         retry_after = resp.headers.get("Retry-After")
-        delay = float(retry_after) if retry_after and retry_after.replace(".", "", 1).isdigit() else (2 ** attempt)
-        time.sleep(delay)
+        requested_delay = float(retry_after) if retry_after and retry_after.replace(".", "", 1).isdigit() else None
+        if attempt == MAX_RETRIES or (requested_delay is not None and requested_delay > MAX_RETRY_DELAY):
+            resp.raise_for_status()
+        time.sleep(requested_delay if requested_delay is not None else 2 ** attempt)
 
 
 def extract_embedded_json(html: str, key: str):
