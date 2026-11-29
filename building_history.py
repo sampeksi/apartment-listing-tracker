@@ -21,10 +21,27 @@ ban robotic/programmatic queries. Per PRH's stated attribution requirement:
 company data sourced from PRH's avoindata.prh.fi open data service.
 """
 import json
+import time
 
 import requests
 
 PRH_COMPANY_SEARCH_URL = "https://avoindata.prh.fi/opendata-ytj-api/v3/companies"
+MAX_RETRIES = 3
+
+
+def _get_with_retry(session: requests.Session, url: str, **kwargs) -> requests.Response:
+    """Confirmed hitting Etuovi's rate limit (429) when fetching many
+    housing-company pages back to back in a short window - without this, a
+    rate-limited fetch looked identical to a building genuinely having no
+    rental history, silently losing real data rather than erroring loudly."""
+    for attempt in range(MAX_RETRIES + 1):
+        resp = session.get(url, **kwargs)
+        if resp.status_code != 429 or attempt == MAX_RETRIES:
+            resp.raise_for_status()
+            return resp
+        retry_after = resp.headers.get("Retry-After")
+        delay = float(retry_after) if retry_after and retry_after.replace(".", "", 1).isdigit() else (2 ** attempt)
+        time.sleep(delay)
 
 
 def extract_embedded_json(html: str, key: str):
@@ -66,11 +83,11 @@ def extract_embedded_json(html: str, key: str):
 def fetch_housing_company_page(session: requests.Session, business_id: str, base_url: str) -> str:
     # municipality/district path segments are decorative - the server
     # resolves purely off the business ID and 301-redirects to the real URL
-    resp = session.get(
+    resp = _get_with_retry(
+        session,
         f"{base_url}/myytavat-asunnot/x/x/taloyhtiot/{business_id}",
         timeout=30,
     )
-    resp.raise_for_status()
     return resp.text
 
 
