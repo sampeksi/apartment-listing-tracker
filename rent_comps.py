@@ -26,15 +26,20 @@ buckets, via the same yearMin/yearMax filters the sale search already
 supported) is the primary stratified fallback; estimate_rent_by_condition()
 is kept too but only as a secondary cross-check, not the main driver.
 
-Both run the same underlying bucketing: query once per bucket, and if any
-bucket is too thin at the city level, widen ALL buckets to the region
-together rather than independently - confirmed by testing that independent
-widening produces a geography confound (a thin bucket's region-widened
-sample can pull in a pricier/cheaper city than another bucket's city-only
+Both run the same underlying bucketing, now three geographic tiers deep:
+district (client-side filtered on addressLine2, free - no extra query
+beyond the city-level one already needed) -> city -> region, trying each
+only if every bucket meets MIN_COMPS there, same tier for every bucket at
+once rather than independently - confirmed by testing that independent
+widening produces a geography confound (a thin bucket's wider-scope sample
+can pull in a pricier/cheaper area than another bucket's narrower-scope
 sample, making the comparison compare location, not the bucketed
-dimension). If every bucket for the apartment's own room count comes back
-empty, also reports the same breakdown for an adjacent room count, so
-there's at least something to derive a relative adjustment from.
+dimension). District-level often has zero matches at all (confirmed - a
+specific neighborhood can have no recent rentals of a given room count),
+so it's a bonus tier, not a replacement for city/region. If every bucket
+for the apartment's own room count comes back empty, also reports the same
+breakdown for an adjacent room count, so there's at least something to
+derive a relative adjustment from.
 """
 import statistics
 from dataclasses import dataclass
@@ -122,7 +127,11 @@ class RentEstimate:
     median_rent: float
     median_rent_per_sqm: float
     sample_size: int
-    widened_to_region: bool  # True if the city-only sample was too thin
+    scope: str  # "district" | "city" | "region" - which geographic tier this was aggregated at
+
+    @property
+    def widened_to_region(self) -> bool:
+        return self.scope == "region"
 
 
 def aggregate(listings: list[dict]) -> tuple[float, float, int] | None:
@@ -145,54 +154,76 @@ def aggregate(listings: list[dict]) -> tuple[float, float, int] | None:
     )
 
 
+def _filter_by_district(listings: list[dict], district_label: str) -> list[dict]:
+    return [l for l in listings if l.get("addressLine2") == district_label]
+
+
+def _tiered_bucket_aggs(
+    session: requests.Session, city: str, room_count: str, all_cities: list[str], base_url: str,
+    bucket_filters: dict[str, dict], district_label: str | None = None,
+) -> tuple[str, dict]:
+    """(scope, {label: agg_or_None}) - tries district (if a label is given,
+    client-side filtered on addressLine2 - free, no extra query beyond the
+    city-level one already needed) -> city -> region, using the first tier
+    where EVERY bucket meets MIN_COMPS there. Never mixes tiers across
+    buckets - see module docstring for why that would confound the
+    bucketed dimension (condition/era) with geography."""
+    city_listings_by_bucket = {
+        label: fetch_rental_listings(session, [city], room_count, base_url, **filters)
+        for label, filters in bucket_filters.items()
+    }
+
+    if district_label:
+        district_aggs = {
+            label: aggregate(_filter_by_district(listings, district_label))
+            for label, listings in city_listings_by_bucket.items()
+        }
+        if all(agg and agg[2] >= MIN_COMPS for agg in district_aggs.values()):
+            return "district", district_aggs
+
+    city_aggs = {label: aggregate(listings) for label, listings in city_listings_by_bucket.items()}
+    if all(agg and agg[2] >= MIN_COMPS for agg in city_aggs.values()):
+        return "city", city_aggs
+
+    region_aggs = {
+        label: aggregate(fetch_rental_listings(session, all_cities, room_count, base_url, **filters))
+        for label, filters in bucket_filters.items()
+    }
+    return "region", region_aggs
+
+
 def _widened_estimate(
     session: requests.Session, city: str, room_count: str, all_cities: list[str], base_url: str,
-    overall_conditions: list[str] | None = None,
+    overall_conditions: list[str] | None = None, district_label: str | None = None,
 ) -> RentEstimate | None:
-    """City-level comps first; widen to the whole configured city cluster if
-    there aren't enough (sparse markets in the smaller towns)."""
-    city_listings = fetch_rental_listings(session, [city], room_count, base_url, overall_conditions)
-    city_agg = aggregate(city_listings)
-
-    if city_agg and city_agg[2] >= MIN_COMPS:
-        rent, rent_per_sqm, n = city_agg
-        return RentEstimate(rent, rent_per_sqm, n, widened_to_region=False)
-
-    region_listings = fetch_rental_listings(session, all_cities, room_count, base_url, overall_conditions)
-    region_agg = aggregate(region_listings)
-    if not region_agg:
+    filters = {"overall_conditions": overall_conditions} if overall_conditions else {}
+    scope, aggs = _tiered_bucket_aggs(
+        session, city, room_count, all_cities, base_url, {"only": filters}, district_label
+    )
+    agg = aggs["only"]
+    if not agg:
         return None
-    rent, rent_per_sqm, n = region_agg
-    return RentEstimate(rent, rent_per_sqm, n, widened_to_region=True)
+    rent, rent_per_sqm, n = agg
+    return RentEstimate(rent, rent_per_sqm, n, scope=scope)
 
 
 def estimate_rent(
-    session: requests.Session, city: str, room_count: str, all_cities: list[str], base_url: str
+    session: requests.Session, city: str, room_count: str, all_cities: list[str], base_url: str,
+    district_label: str | None = None,
 ) -> RentEstimate | None:
-    return _widened_estimate(session, city, room_count, all_cities, base_url)
+    return _widened_estimate(session, city, room_count, all_cities, base_url, district_label=district_label)
 
 
 def _bucketed_estimates(
     session: requests.Session, city: str, room_count: str, all_cities: list[str], base_url: str,
-    bucket_filters: dict[str, dict],
+    bucket_filters: dict[str, dict], district_label: str | None = None,
 ) -> dict:
-    """RentEstimate|None per bucket label, all buckets sharing the same
-    geographic scope - city-only if every bucket meets MIN_COMPS there,
-    otherwise all widened to the region together. Letting buckets widen
-    independently would mean a thin bucket's region-wide sample could pull
-    in a pricier/cheaper city than another bucket's city-only sample,
-    confounding the bucketed dimension (condition or era) with geography."""
-    def agg_for(cities_arg: list[str], filters: dict):
-        return aggregate(fetch_rental_listings(session, cities_arg, room_count, base_url, **filters))
-
-    city_aggs = {label: agg_for([city], filters) for label, filters in bucket_filters.items()}
-    if all(agg and agg[2] >= MIN_COMPS for agg in city_aggs.values()):
-        return {l: RentEstimate(agg[0], agg[1], agg[2], widened_to_region=False) for l, agg in city_aggs.items()}
-
-    region_aggs = {label: agg_for(all_cities, filters) for label, filters in bucket_filters.items()}
+    scope, aggs = _tiered_bucket_aggs(
+        session, city, room_count, all_cities, base_url, bucket_filters, district_label
+    )
     return {
-        l: (RentEstimate(agg[0], agg[1], agg[2], widened_to_region=True) if agg and agg[2] >= MIN_COMPS else None)
-        for l, agg in region_aggs.items()
+        label: (RentEstimate(agg[0], agg[1], agg[2], scope=scope) if agg and agg[2] >= MIN_COMPS else None)
+        for label, agg in aggs.items()
     }
 
 
@@ -208,14 +239,14 @@ def _adjacent_room_count(room_count: str) -> str | None:
 
 def _bucketed_estimate_with_fallback(
     session: requests.Session, city: str, room_count: str, all_cities: list[str], base_url: str,
-    bucket_filters: dict[str, dict], subject_bucket: str | None,
+    bucket_filters: dict[str, dict], subject_bucket: str | None, district_label: str | None = None,
 ) -> dict:
     """Bucketed comps for room_count. If the bucket matching the subject's
     own value has no data (or, with no known subject value, if no bucket
     has any data), also returns the same breakdown for an adjacent room
     count - not a substitute, just enough to derive a relative adjustment
     from a bigger sample rather than having nothing at all."""
-    primary = _bucketed_estimates(session, city, room_count, all_cities, base_url, bucket_filters)
+    primary = _bucketed_estimates(session, city, room_count, all_cities, base_url, bucket_filters, district_label)
 
     have_enough = primary.get(subject_bucket) if subject_bucket else any(primary.values())
     if have_enough:
@@ -223,7 +254,7 @@ def _bucketed_estimate_with_fallback(
 
     fallback_room_count = _adjacent_room_count(room_count)
     fallback_estimates = (
-        _bucketed_estimates(session, city, fallback_room_count, all_cities, base_url, bucket_filters)
+        _bucketed_estimates(session, city, fallback_room_count, all_cities, base_url, bucket_filters, district_label)
         if fallback_room_count else None
     )
     return {
@@ -236,14 +267,14 @@ def _bucketed_estimate_with_fallback(
 
 def estimate_rent_by_condition(
     session: requests.Session, city: str, room_count: str, all_cities: list[str], base_url: str,
-    subject_condition: str | None = None,
+    subject_condition: str | None = None, district_label: str | None = None,
 ) -> dict:
     """GOOD/SATISFACTORY/TOLERABLE rent estimates for room_count. A listing's
     condition is inferred purely from which of the three queries returned
     its friendlyId - no per-listing detail fetch needed. Secondary signal
     only now - see estimate_rent_by_era(), which the evidence favors."""
     return _bucketed_estimate_with_fallback(
-        session, city, room_count, all_cities, base_url, CONDITION_FILTERS, subject_condition
+        session, city, room_count, all_cities, base_url, CONDITION_FILTERS, subject_condition, district_label
     )
 
 
@@ -259,12 +290,12 @@ def era_bucket_for_year(construction_year: int | None) -> str | None:
 
 def estimate_rent_by_era(
     session: requests.Session, city: str, room_count: str, all_cities: list[str], base_url: str,
-    subject_construction_year: int | None = None,
+    subject_construction_year: int | None = None, district_label: str | None = None,
 ) -> dict:
     """pre_1980/1980_2000/2000_plus rent estimates for room_count - the
     primary stratified fallback (see module docstring for why era beats
     condition as a rent predictor)."""
     return _bucketed_estimate_with_fallback(
         session, city, room_count, all_cities, base_url,
-        ERA_FILTERS, era_bucket_for_year(subject_construction_year),
+        ERA_FILTERS, era_bucket_for_year(subject_construction_year), district_label,
     )

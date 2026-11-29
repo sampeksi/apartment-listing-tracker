@@ -107,6 +107,7 @@ SCENARIO_ORDER = ("conservative", "balanced", "fullLeverage")
 # also run at this downside rent so the investment decision gets checked
 # against a plausible miss, not just the point estimate
 RENT_DOWNSIDE_FACTOR = 0.9
+SCOPE_SUFFIXES = {"district": "district-level", "city": "", "region": "regional"}
 
 RENT_SOURCE_LABELS = {
     "disclosed_contract_rent": "disclosed contract rent",
@@ -148,7 +149,7 @@ def format_message(
         "",
         f"Area rent comp: {rent_estimate.median_rent:,.0f} €/mo "
         f"(n={rent_estimate.sample_size}"
-        f"{', regional' if rent_estimate.widened_to_region else ''})",
+        f"{', ' + SCOPE_SUFFIXES[rent_estimate.scope] if SCOPE_SUFFIXES[rent_estimate.scope] else ''})",
     ]
 
     refined_rent = llm_result.get("estimatedMonthlyRent")
@@ -248,8 +249,14 @@ def main():
             property_info = details.get("property") or {}
             city = (property_info.get("municipality") or {}).get("defaultName", "")
             room_count = residence.get("roomCount", "")
+            district = property_info.get("district") or {}
+            # matches the addressLine2 format search results use ("District City") -
+            # confirmed; client-side filtered, no extra API call needed
+            district_label = f"{district['defaultName']} {city}" if district.get("defaultName") and city else None
 
-            rent_estimate = estimate_rent(rental_session, city, room_count, all_cities, rental_base_url)
+            rent_estimate = estimate_rent(
+                rental_session, city, room_count, all_cities, rental_base_url, district_label
+            )
             if rent_estimate is None:
                 print(f"  No rent comps found for {city}/{room_count}, skipping.")
                 continue
@@ -257,7 +264,8 @@ def main():
             subject_construction_year = residence.get("constructionFinishedYear")
             try:
                 era_rent_breakdown = estimate_rent_by_era(
-                    rental_session, city, room_count, all_cities, rental_base_url, subject_construction_year
+                    rental_session, city, room_count, all_cities, rental_base_url,
+                    subject_construction_year, district_label,
                 )
             except Exception as e:
                 print(f"  Warning: era-stratified rent comp failed: {e}")
@@ -266,7 +274,8 @@ def main():
             subject_condition = (residence.get("inspection") or {}).get("overallCondition")
             try:
                 condition_rent_breakdown = estimate_rent_by_condition(
-                    rental_session, city, room_count, all_cities, rental_base_url, subject_condition
+                    rental_session, city, room_count, all_cities, rental_base_url,
+                    subject_condition, district_label,
                 )
             except Exception as e:
                 print(f"  Warning: condition-stratified rent comp failed: {e}")

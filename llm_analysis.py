@@ -182,6 +182,7 @@ def format_rental_history(active: list, past: list) -> str:
 
 
 ERA_LABELS = {"pre_1980": "pre-1980", "1980_2000": "1980-2000", "2000_plus": "2000+"}
+SCOPE_LABELS = {"district": "district-level", "city": "city-level", "region": "widened to regional cluster"}
 
 
 def _format_bucket_estimates(estimates: dict, labels: dict | None = None) -> str:
@@ -193,8 +194,7 @@ def _format_bucket_estimates(estimates: dict, labels: dict | None = None) -> str
         else:
             lines.append(
                 f"- {label}: {est.median_rent:.0f} EUR/month "
-                f"(median {est.median_rent_per_sqm:.2f} EUR/sqm, n={est.sample_size}"
-                f"{', widened to regional cluster' if est.widened_to_region else ''})"
+                f"(median {est.median_rent_per_sqm:.2f} EUR/sqm, n={est.sample_size}, {SCOPE_LABELS[est.scope]})"
             )
     return "\n".join(lines)
 
@@ -262,8 +262,7 @@ def build_user_message(
         "",
         f"Generic area-wide rent comp: {rent_estimate.median_rent:.0f} EUR/month "
         f"(median {rent_estimate.median_rent_per_sqm:.2f} EUR/sqm, "
-        f"sample size {rent_estimate.sample_size}"
-        f"{', widened to regional cluster' if rent_estimate.widened_to_region else ''})",
+        f"sample size {rent_estimate.sample_size}, {SCOPE_LABELS[rent_estimate.scope]})",
         "",
         "This specific building's own rental history (more precise when present):",
         format_rental_history(*building_rental_history),
